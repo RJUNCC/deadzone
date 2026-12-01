@@ -1005,7 +1005,9 @@ private slots:
         const auto pads = Gamepads::scan(dir.filePath("input"), dir.filePath("class"));
         QCOMPARE(pads.size(), 1);
         QCOMPARE(pads.first().name, QString("Fancy Wireless Controller"));
-        QVERIFY(!pads.first().readable);
+        // Root reads files whatever their permissions (CI runs as root).
+        if (::geteuid() != 0)
+            QVERIFY(!pads.first().readable);
     }
 
     void faceButtonRule()
