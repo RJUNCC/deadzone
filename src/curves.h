@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include <QJsonObject>
 #include <QList>
 #include <QPointF>
@@ -64,6 +66,14 @@ struct Profile {
 };
 
 namespace Curves {
+// No deadzone goes past half the travel: beyond that a stick or trigger is
+// mostly dead. The window's outer edge sliders start at 50%, so there the
+// two never cross. A deadzone saved above 50% (older versions allowed 90%
+// on triggers) is lowered to 50% when it loads.
+constexpr double maxDeadzone = 0.5;
+// Rounds up to a whole percent, ignoring the float error that turns 0.09
+// into 0.0900000001 and so 10%.
+inline double ceilPercent(double v) { return std::ceil(v * 100 - 1e-9) / 100; }
 // The exponent or drawn curve, for a value already past the deadzone (0..1).
 double response(double scaled, const StickSettings &settings);
 // How far the deadzone reaches along a unit direction (dx, dy).

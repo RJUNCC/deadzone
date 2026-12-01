@@ -1,0 +1,42 @@
+#!/bin/sh
+# Lints the QML with Qt's qmllint and fails on any warning that is not in
+# tests/qmllint-baseline.txt, the warnings known when the check was added.
+# Fixing one prints a reminder to shrink the baseline with --update.
+#
+# Three categories stay off: deadzone hands QML its objects as context
+# properties (backend, theme), which qmllint reports everywhere as
+# unqualified; `backend.revision;` lines are deliberate binding triggers;
+# and a few ids share names with properties on purpose.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+QMLLINT="${QMLLINT:-/usr/lib/qt6/bin/qmllint}"
+BASELINE=tests/qmllint-baseline.txt
+current="$(mktemp)"
+trap 'rm -f "$current"' EXIT
+
+# Line numbers move with every edit, so warnings are compared without them.
+"$QMLLINT" --resource src/resources.qrc --unqualified disable --confusing-expression-statement disable \
+  --id-shadows-member disable src/*.qml 2>&1 \
+  | grep -E '^(Warning|Error): ' | grep -v ' Note: ' \
+  | sed -E 's/^(Warning|Error): ([^:]+):[0-9]+:[0-9]+: /\1: \2: /' | LC_ALL=C sort > "$current" || true
+
+if [ "${1:-}" = "--update" ]; then
+  cp "$current" "$BASELINE"
+  echo "Baseline updated: $(wc -l < "$BASELINE") known warnings."
+  exit 0
+fi
+
+new="$(LC_ALL=C comm -23 "$current" "$BASELINE")"
+fixed="$(LC_ALL=C comm -13 "$current" "$BASELINE")"
+if [ -n "$fixed" ]; then
+  echo "qmllint: these known warnings are gone; run bin/lint --update to drop them from the baseline:"
+  echo "$fixed" | sed 's/^/  /'
+fi
+if [ -n "$new" ]; then
+  echo "FAIL: new QML warnings:" >&2
+  echo "$new" | sed 's/^/  /' >&2
+  exit 1
+fi
+echo "qmllint: no new warnings ($(wc -l < "$current") known)."

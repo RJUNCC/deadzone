@@ -204,13 +204,13 @@ StickSettings stickFrom(const QJsonObject &o)
         s.shape = StickSettings::Custom;
     else if (shape == "cross" || o.value("mode").toString() == "axial")
         s.shape = StickSettings::Cross;
-    s.inner = std::clamp(o.value("inner").toDouble(s.inner), 0.0, 1.0);
-    s.innerY = std::clamp(o.value("innerY").toDouble(s.inner), 0.0, 1.0);
+    s.inner = std::clamp(o.value("inner").toDouble(s.inner), 0.0, Curves::maxDeadzone);
+    s.innerY = std::clamp(o.value("innerY").toDouble(s.inner), 0.0, Curves::maxDeadzone);
     s.split = o.value("split").toBool(false);
     s.radii = QList<double>(8, s.inner);
     const QJsonArray radii = o.value("radii").toArray();
     for (int i = 0; i < 8 && i < radii.size(); ++i)
-        s.radii[i] = std::clamp(radii.at(i).toDouble(), 0.0, 1.0);
+        s.radii[i] = std::clamp(radii.at(i).toDouble(), 0.0, Curves::maxDeadzone);
     s.outer = std::clamp(o.value("outer").toDouble(s.outer), 0.1, 1.0);
     s.anti = std::clamp(o.value("anti").toDouble(s.anti), 0.0, 0.9);
     s.curve = std::clamp(o.value("curve").toDouble(s.curve), 0.2, 4.0);
@@ -238,7 +238,7 @@ QJsonObject triggerJson(const TriggerSettings &t)
 TriggerSettings triggerFrom(const QJsonObject &o)
 {
     TriggerSettings t;
-    t.inner = std::clamp(o.value("inner").toDouble(t.inner), 0.0, 0.9);
+    t.inner = std::clamp(o.value("inner").toDouble(t.inner), 0.0, Curves::maxDeadzone);
     t.outer = std::clamp(o.value("outer").toDouble(t.outer), 0.1, 1.0);
     t.anti = std::clamp(o.value("anti").toDouble(t.anti), 0.0, 0.9);
     return t;
@@ -311,8 +311,8 @@ bool Profile::setValue(const QString &key, double v)
     const QString group = key.section('.', 0, 0), field = key.section('.', 1);
     if (group == "left" || group == "right") {
         StickSettings &s = group == "left" ? left : right;
-        if (field == "inner") s.inner = std::clamp(v, 0.0, 1.0);
-        else if (field == "innerY") s.innerY = std::clamp(v, 0.0, 1.0);
+        if (field == "inner") s.inner = std::clamp(v, 0.0, Curves::maxDeadzone);
+        else if (field == "innerY") s.innerY = std::clamp(v, 0.0, Curves::maxDeadzone);
         else if (field == "split") s.split = v >= 0.5;
         else if (field == "outer") s.outer = std::clamp(v, 0.1, 1.0);
         else if (field == "anti") s.anti = std::clamp(v, 0.0, 0.9);
@@ -327,7 +327,7 @@ bool Profile::setValue(const QString &key, double v)
     }
     if (group == "l2" || group == "r2") {
         TriggerSettings &t = group == "l2" ? l2 : r2;
-        if (field == "inner") t.inner = std::clamp(v, 0.0, 1.0);
+        if (field == "inner") t.inner = std::clamp(v, 0.0, Curves::maxDeadzone);
         else if (field == "outer") t.outer = std::clamp(v, 0.1, 1.0);
         else if (field == "anti") t.anti = std::clamp(v, 0.0, 0.9);
         else return false;

@@ -6,7 +6,10 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <QTcpServer>
+#include <QRegularExpression>
 #include "backend.h"
+#include "coach.h"
 #include "curves.h"
 #include "gamepads.h"
 #include "lightbar.h"
@@ -107,12 +110,25 @@ struct FakePad {
         ev[1].type = EV_SYN; ev[1].code = SYN_REPORT;
         [[maybe_unused]] auto written = ::write(fd, ev, sizeof(ev));
     }
-    static QString findDevice(const QString &name)
+    // Every node with this name right now, so a test can tell its own
+    // virtual pad from one a running deadzone already made.
+    static QStringList devicesNamed(const QString &name)
+    {
+        QStringList found;
+        for (const QString &entry : QDir("/sys/class/input").entryList({"event*"}, QDir::System | QDir::Dirs)) {
+            QFile file("/sys/class/input/" + entry + "/device/name");
+            if (file.open(QIODevice::ReadOnly) && file.readAll().trimmed() == name.toUtf8())
+                found.append("/dev/input/" + entry);
+        }
+        return found;
+    }
+    static QString findDevice(const QString &name, const QStringList &skip = {})
     {
         for (int tries = 0; tries < 100; ++tries) {
             for (const QString &entry : QDir("/sys/class/input").entryList({"event*"}, QDir::System | QDir::Dirs)) {
                 QFile file("/sys/class/input/" + entry + "/device/name");
                 if (file.open(QIODevice::ReadOnly) && file.readAll().trimmed() == name.toUtf8()
+                    && !skip.contains("/dev/input/" + entry)
                     && ::access(QFile::encodeName("/dev/input/" + entry).constData(), R_OK) == 0)
                     return "/dev/input/" + entry;
             }
@@ -432,12 +448,28 @@ private slots:
         QVERIFY(qAbs(backend.profile().left.radii[1] - 0.2 * std::sqrt(2.0)) < 1e-9);
     }
 
-    void deadzoneReachesFullTravel()
+    void deadzoneStopsAtHalfTravel()
     {
         Profile p;
         QVERIFY(p.setValue("left.inner", 1.0));
-        QCOMPARE(p.left.inner, 1.0);
-        QCOMPARE(Curves::stick({0.9, 0}, p.left), QPointF(0, 0));
+        QCOMPARE(p.left.inner, Curves::maxDeadzone);
+        QCOMPARE(Curves::stick({0.45, 0}, p.left), QPointF(0, 0));
+        QVERIFY(Curves::stick({0.9, 0}, p.left).x() > 0);
+        QVERIFY(p.setValue("left.innerY", 0.8));
+        QCOMPARE(p.left.innerY, Curves::maxDeadzone);
+        QVERIFY(p.setValue("r2.inner", 0.9));
+        QCOMPARE(p.r2.inner, Curves::maxDeadzone);
+
+        // A square deadzone turned custom keeps its corners inside the cap.
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        backend.change("left.shape", StickSettings::Square);
+        backend.change("left.inner", 0.5);
+        backend.change("left.shape", StickSettings::Custom);
+        for (double radius : backend.profile().left.radii)
+            QVERIFY(radius <= Curves::maxDeadzone + 1e-9);
+        backend.setRadius("left", 0, 0.9);
+        QCOMPARE(backend.profile().left.radii[0], Curves::maxDeadzone);
     }
 
     void curvePresets()
@@ -734,9 +766,10 @@ private slots:
         FakePad pad("deadzone test xbox pad", 0x045e, 0x02ea, -32768, 32767, 1023,
                     {BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR});
         QVERIFY2(!pad.path.isEmpty(), "uinput not available");
+        const QStringList before = FakePad::devicesNamed("Deadzone Xbox 360 Pad");
         Remapper remapper(pad.path, "xpad", true, Presets::make("rocketleague"));
         remapper.start();
-        const QString out = FakePad::findDevice("Deadzone Xbox 360 Pad");
+        const QString out = FakePad::findDevice("Deadzone Xbox 360 Pad", before);
         QVERIFY(!out.isEmpty());
         PadReader reader(out);
         pad.send(EV_ABS, ABS_X, 32767);
@@ -760,9 +793,10 @@ private slots:
         Profile profile = Presets::make("rocketleague");
         profile.buttons[Cross] = R1;               // Jump moved to R1...
         profile.buttons[L1] = Profile::FullR2;     // ...and boost on L1.
+        const QStringList before = FakePad::devicesNamed("Deadzone Xbox 360 Pad");
         Remapper remapper(pad.path, "playstation", true, profile);
         remapper.start();
-        PadReader reader(FakePad::findDevice("Deadzone Xbox 360 Pad"));
+        PadReader reader(FakePad::findDevice("Deadzone Xbox 360 Pad", before));
         QVERIFY(reader.fd >= 0);
         // Square is the left button, which the Xbox pad calls X.
         pad.send(EV_KEY, BTN_WEST, 1);
@@ -866,7 +900,7 @@ private slots:
 
         QJsonObject wild{{"left", QJsonObject{{"inner", 5.0}, {"curve", -1.0}}}};
         const Profile clamped = Profile::fromJson(wild);
-        QCOMPARE(clamped.left.inner, 1.0);
+        QCOMPARE(clamped.left.inner, Curves::maxDeadzone);
         QCOMPARE(clamped.left.curve, 0.2);
     }
 
@@ -1000,6 +1034,616 @@ private slots:
         Theme theme(dir.path());
         QCOMPARE(theme.accent(), QString("#112233"));
         QCOMPARE(theme.accentForeground(), QString("white"));
+    }
+
+    // ---- Tune by feel ----
+
+    static QStringList questionIds(const Coach &coach)
+    {
+        QStringList ids;
+        for (const QVariant &q : coach.questions())
+            ids.append(q.toMap().value("id").toString());
+        return ids;
+    }
+
+    void coachAsksOnlyWhatApplies()
+    {
+        Coach coach;
+        coach.start();
+        QCOMPARE(questionIds(coach), QStringList({"areas"}));
+        QVERIFY(!coach.complete());
+        coach.answer("areas", QStringList{"steering", "flips"});
+        QCOMPARE(questionIds(coach), QStringList({"areas", "steering", "where", "flips"}));
+        coach.answer("areas", QStringList{"creep"});
+        QCOMPARE(questionIds(coach), QStringList({"areas"}));
+        QVERIFY(coach.complete());
+    }
+
+    void coachNudgesAndHalvesOnReversal()
+    {
+        Profile profile;
+        profile.left.curve = 1.0;
+        const QHash<QString, double> game{{"steering", 1.3}, {"aerial", 1.3}, {"deadzone", 0.0}, {"dodge", 0.6}};
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"steering"});
+        coach.answer("steering", "twitchy");
+        coach.answer("where", "middle");
+        coach.submit(profile, game, {});
+        QCOMPARE(coach.stage(), Coach::Ready);
+        QCOMPARE(coach.changes().size(), 1);
+        QCOMPARE(coach.changes().first().key, QString("left.curve"));
+        QCOMPARE(coach.changes().first().to, 1.3);   // Calmer: a full step up.
+        QCOMPARE(coach.tips().size(), 1);
+        QCOMPARE(coach.tips().first().key, QString("steering"));
+        QCOMPARE(coach.tips().first().to, 1.1);
+
+        profile.left.curve = 1.3;
+        coach.beginRound(10, 0);
+        coach.endRound();
+        QCOMPARE(coach.stage(), Coach::FollowUp);
+        QVERIFY(!coach.complete());
+        coach.answer("overall", "better");
+        coach.answer("steering", "slow");   // Overshot: the step halves.
+        coach.answer("more", QStringList{"none"});
+        coach.submit(profile, game, {});
+        QCOMPARE(coach.scale("steering"), 0.5);
+        QCOMPARE(coach.changes().first().to, 1.15);
+
+        coach.beginRound(10, 0);
+        coach.endRound();
+        coach.answer("overall", "better");
+        coach.answer("steering", "good");
+        coach.answer("more", QStringList{"none"});
+        coach.submit(profile, game, {});
+        QCOMPARE(coach.stage(), Coach::Done);
+        QVERIFY(coach.changes().isEmpty());
+    }
+
+    void coachUsesMeasuredDriftAndRevertsWorse()
+    {
+        Profile profile;
+        profile.left.inner = 0.05;
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"creep"});
+        Coach::Measured measured;
+        measured.leftDrift = 0.07;
+        coach.submit(profile, {}, measured);
+        QCOMPARE(coach.changes().first().key, QString("left.inner"));
+        QCOMPARE(coach.changes().first().to, 0.09);   // Just past the measured drift.
+
+        coach.setBefore(profile.toJson());
+        coach.beginRound(5, 100);
+        QCOMPARE(coach.roundEnds(), qint64(400));
+        coach.endRound();
+        coach.answer("overall", "worse");
+        coach.answer("creep", "still");
+        coach.answer("more", QStringList{"boost"});
+        QVERIFY(questionIds(coach).contains("boost"));
+        coach.answer("boost", "still");
+        coach.submit(profile, {}, {});
+        QVERIFY(coach.revert());
+        QCOMPARE(coach.scale("creep"), 0.5);
+        QCOMPARE(coach.active(), QStringList({"creep", "boost"}));
+    }
+
+    void coachRoundTrips()
+    {
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"aerial"});
+        coach.answer("aerial", "slow");
+        coach.submit(Profile(), {{"aerial", 1.2}}, {});
+        coach.setProfiles("Default", "Trial: Default");
+        const Coach back = Coach::fromJson(coach.toJson());
+        QCOMPARE(back.stage(), Coach::Ready);
+        QCOMPARE(back.trialName(), QString("Trial: Default"));
+        QCOMPARE(back.tips().size(), 1);
+        QCOMPARE(back.tips().first().to, 1.4);
+        QCOMPARE(back.toJson(), coach.toJson());
+    }
+
+    void coachUnderstandsPlainWords()
+    {
+        Coach coach;
+        coach.start();
+        QVariantMap a = coach.understand("Turning feels twitchy halfway through the push, and I keep flipping by accident.");
+        QCOMPARE(a.value("areas").toStringList(), QStringList({"steering", "flips"}));
+        QCOMPARE(a.value("steering").toString(), QString("twitchy"));
+        QCOMPARE(a.value("where").toString(), QString("middle"));
+        QCOMPARE(a.value("flips").toString(), QString("accidental"));
+        QVERIFY(!a.value("understood").toStringList().isEmpty());
+
+        // Air on its own takes the feel; a negation does not count.
+        a = coach.understand("air rolls are too slow but steering is not twitchy");
+        QCOMPARE(a.value("aerial").toString(), QString("slow"));
+        QVERIFY(!a.value("areas").toStringList().contains("steering"));
+
+        a = coach.understand("the car drifts on its own and boost never reaches full");
+        QCOMPARE(a.value("areas").toStringList(), QStringList({"creep", "boost"}));
+        QVERIFY(coach.understand("i like pizza").value("understood").toStringList().isEmpty());
+        // A denied problem is not a problem, apostrophe or not.
+        QVERIFY(!coach.understand("i dont accidentally flip or anything").value("areas").toStringList().contains("flips"));
+        QVERIFY(!coach.understand("I don't accidentally flip").value("areas").toStringList().contains("flips"));
+        // "deadzone" is not "dead", and "repair" is not "air".
+        a = coach.understand("the deadzone is too small, the car drifts");
+        QCOMPARE(a.value("areas").toStringList(), QStringList({"creep"}));
+        QVERIFY(!coach.understand("small fixes after a repair").value("areas").toStringList().contains("aerial"));
+
+        // Applying fills in the choices, unlocking follow-on questions.
+        coach.applyAnswers(coach.understand("steering is sluggish near the edge"));
+        QCOMPARE(coach.answers().value("steering").toString(), QString("slow"));
+        QCOMPARE(coach.answers().value("where").toString(), QString("edge"));
+        QVERIFY(coach.complete());
+    }
+
+    void coachUnderstandsFollowUps()
+    {
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"steering"});
+        coach.answer("steering", "twitchy");
+        coach.answer("where", "middle");
+        coach.submit(Profile(), {}, {});
+        coach.beginRound(5, 0);
+        coach.endRound();
+        const QVariantMap a = coach.understand("Better overall, steering is good now, but my small corrections get ignored");
+        QCOMPARE(a.value("overall").toString(), QString("better"));
+        QCOMPARE(a.value("steering").toString(), QString("good"));
+        QCOMPARE(a.value("more").toStringList(), QStringList({"small"}));
+        // Nonsense from anywhere never becomes an answer.
+        QVERIFY(coach.validAnswers({{"overall", "amazing"}, {"bogus", "x"}}).isEmpty());
+    }
+
+    void coachReadsThePlayersOwnWords()
+    {
+        // Real descriptions from a play test, round 1 on air control.
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"aerial"});
+        coach.answer("aerial", "slow");
+        coach.submit(Profile(), {{"aerial", 1.3}}, {});
+        coach.beginRound(10, 0);
+        coach.endRound();
+
+        QVariantMap a = coach.understand(
+            "i dont accidentally flip or anything. but i feel liek its slow. i want it fast but i dont want to overshoot. "
+            "i do kinda like the slowness though but i just which it was a little more responsive. i wish i can also air "
+            "roll a little bit faster with this type of slowness. and i feel like it only gest faster when im "
+            "non-airrolling controlling my car in the air at the end of the turn, like when i do a 360 or something like that");
+        QCOMPARE(a.value("aerial").toString(), QString("slow"));
+        QCOMPARE(a.value("steering").toString(), QString("slow"));
+        QCOMPARE(a.value("more").toStringList(), QStringList({"steering"}));
+        QVERIFY(!a.value("more").toStringList().contains("flips"));
+
+        a = coach.understand("now after i flip the car, it feels like its over air rolling");
+        QCOMPARE(a.value("aerial").toString(), QString("twitchy"));
+    }
+
+    void coachAsksOllamaOnlyWhenAllowed()
+    {
+        // A stand-in for Ollama that answers with one good and one bogus answer.
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QByteArray request;
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            QTcpSocket *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                request += socket->readAll();
+                const qsizetype end = request.indexOf("\r\n\r\n");
+                const QRegularExpressionMatch length = QRegularExpression("Content-Length: (\\d+)", QRegularExpression::CaseInsensitiveOption).match(request);
+                if (end < 0 || !length.hasMatch() || request.size() - end - 4 < length.captured(1).toInt())
+                    return;
+                const QByteArray body = QJsonDocument(QJsonObject{{"response", R"({"areas":["aerial"],"aerial":"twitchy","bogus":"x"})"}}).toJson();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size())
+                              + "\r\nConnection: close\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        backend.setOllamaUrl(QString("http://127.0.0.1:%1").arg(server.serverPort()));
+        backend.coachStart();
+        // Off by default: the built-in reader, and no request at all.
+        backend.coachDescribe("steering is sluggish");
+        QCOMPARE(backend.coach().value("answers").toMap().value("steering").toString(), QString("slow"));
+        QVERIFY(request.isEmpty());
+
+        backend.setCoachOllama(true);
+        backend.coachStart();
+        backend.coachDescribe("it feels floaty in the air");
+        QTRY_COMPARE(backend.coach().value("answers").toMap().value("aerial").toString(), QString("twitchy"));
+        QVERIFY(!backend.coach().value("answers").toMap().contains("bogus"));
+        QVERIFY(request.contains("\"keep_alive\":0"));
+        QVERIFY(request.contains("floaty in the air"));
+
+        // Ollama gone: the built-in reader answers, and says so.
+        server.close();
+        backend.coachStart();
+        backend.coachDescribe("the car drifts on its own");
+        QTRY_VERIFY(!backend.coach().value("thinking").toBool());
+        QVERIFY(backend.coach().value("note").toString().contains("built-in"));
+        QCOMPARE(backend.coach().value("answers").toMap().value("areas").toStringList(), QStringList({"creep"}));
+    }
+
+    void smallLiveChangesStillShow()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        QSignalSpy drawn(&backend, &Backend::liveChanged);
+        LiveState state;
+        state.leftRaw = {0.2, 0};
+        backend.previewLive(state);
+        QTRY_VERIFY(drawn.count() >= 1);
+        drawn.clear();
+        // Creeping by less than a pixel is not drawn at once, but within a second.
+        state.leftRaw = {0.205, 0};
+        backend.previewLive(state);
+        QCOMPARE(drawn.count(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(drawn.count() == 1, 2000);
+        QCOMPARE(backend.leftRaw().x(), 0.205);
+    }
+
+    void coachFollowsRenamesAndKeepsWork()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        const int count = backend.profileNames().size();
+        backend.coachStart();
+        backend.coachAnswer("areas", QStringList{"boost"});
+        backend.coachSubmit();
+        const double tuned = backend.profile().r2.outer;
+        // Renaming the trial keeps its work.
+        backend.renameProfile("My trial");
+        QCOMPARE(backend.coach().value("trial").toString(), QString("My trial"));
+        // The normal profile gone: keeping saves the trial instead of losing it.
+        const QString base = backend.coach().value("base").toString();
+        backend.selectProfile(backend.profileNames().indexOf(base));
+        backend.deleteProfile();
+        backend.coachFinish("keep");
+        QCOMPARE(backend.profileNames().size(), count);
+        QVERIFY(std::any_of(backend.profiles().cbegin(), backend.profiles().cend(),
+                            [&](const Profile &p) { return qFuzzyCompare(p.r2.outer, tuned); }));
+    }
+
+    void coachNeverStallsWithNothingToNudge()
+    {
+        Profile profile;
+        profile.left.curve = 1.0;
+        profile.left.outer = 1.0;
+        profile.left.anti = 0.0;
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"steering"});
+        coach.answer("steering", "uneven");
+        coach.answer("where", "middle");
+        coach.submit(profile, {}, {});
+        // Straight curve, full outer edge, no anti-deadzone: nothing left to try.
+        QCOMPARE(coach.stage(), Coach::Done);
+
+        profile.left.outer = 0.9;
+        coach.start();
+        coach.answer("areas", QStringList{"steering"});
+        coach.answer("steering", "uneven");
+        coach.answer("where", "middle");
+        coach.submit(profile, {}, {});
+        QCOMPARE(coach.changes().first().key, QString("left.outer"));   // The fallback lever.
+    }
+
+    void coachRoundWaitsForASessionCheck()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        backend.coachStart();
+        backend.coachAnswer("areas", QStringList{"boost"});
+        backend.coachSubmit();
+        backend.startSession(10);
+        backend.coachBeginRound(5);
+        QCOMPARE(backend.coach().value("stage").toString(), QString("ready"));
+        QCOMPARE(backend.sessionDuration(), 600);   // The check's own length, untouched.
+    }
+
+    void coachIgnoresALateOllamaReply()
+    {
+        // A stand-in that takes a moment to answer, like a model loading.
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            QTcpSocket *socket = server.nextPendingConnection();
+            QTimer::singleShot(300, socket, [socket] {
+                const QByteArray body = QJsonDocument(QJsonObject{{"response", R"({"areas":["creep"]})"}}).toJson();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size())
+                              + "\r\nConnection: close\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        backend.setOllamaUrl(QString("http://127.0.0.1:%1").arg(server.serverPort()));
+        backend.setCoachOllama(true);
+        backend.coachStart();
+        backend.coachDescribe("the car drifts");
+        QVERIFY(backend.coach().value("thinking").toBool());
+        backend.coachStart();   // Started over while it was thinking.
+        QTest::qWait(900);
+        QVERIFY(backend.coach().value("answers").toMap().isEmpty());
+        QVERIFY(!backend.coach().value("thinking").toBool());
+    }
+
+    void tuneHistoryKeepsEveryEnding()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        const QString base = backend.profile().name;
+        const double normalBoost = backend.profile().r2.outer;
+        auto tune = [&] {
+            backend.coachStart();
+            backend.coachAnswer("areas", QStringList{"boost"});
+            backend.coachSubmit();
+            backend.coachBeginRound(5);
+            backend.coachStopRound();
+        };
+
+        // Discarded by accident: still in the history, and the result comes back.
+        tune();
+        const double tuned = backend.profile().r2.outer;
+        backend.coachFinish("discard");
+        QCOMPARE(backend.tuneHistory().size(), 1);
+        QVariantMap entry = backend.tuneHistory().first().toMap();
+        QCOMPARE(entry.value("how").toString(), QString("discard"));
+        QCOMPARE(entry.value("rounds").toInt(), 1);
+        QCOMPARE(entry.value("changes").toList().size(), 1);
+        QCOMPARE(backend.profile().r2.outer, normalBoost);
+        backend.restoreTune(0, "after");
+        QVERIFY(backend.profile().name.contains("tune"));
+        QCOMPARE(backend.profile().r2.outer, tuned);
+
+        // Kept, then regretted: the settings from before come back too.
+        backend.selectProfile(backend.profileNames().indexOf(base));
+        tune();
+        backend.coachFinish("keep");
+        QCOMPARE(backend.tuneHistory().size(), 2);
+        QCOMPARE(backend.tuneHistory().first().toMap().value("how").toString(), QString("keep"));
+        backend.restoreTune(0, "before");
+        QVERIFY(backend.profile().name.contains("before tune"));
+        QCOMPARE(backend.profile().r2.outer, normalBoost);
+
+        // The history survives a restart, and entries can be removed.
+        Backend again(dir.filePath("config.json"), false);
+        QCOMPARE(again.tuneHistory().size(), 2);
+        again.deleteTune(0);
+        QCOMPARE(again.tuneHistory().size(), 1);
+    }
+
+    void coachJustMeasures()
+    {
+        Profile profile;
+        profile.left.inner = 0.05;
+        Coach coach;
+        coach.startMeasure();
+        QCOMPARE(coach.stage(), Coach::Ready);
+        QCOMPARE(coach.mode(), QString("measure"));
+        coach.beginRound(5, 0);
+        coach.setMeasured({QVariantMap{{"text", "Left stick: raise the deadzone to 9%"}, {"why", "It rests at 7%."},
+                                       {"settings", QVariantMap{{"left.inner", 0.09}}}}});
+        coach.endRound();
+        // The trial is still the normal profile: nothing to compare yet.
+        QVERIFY(!questionIds(coach).contains("overall"));
+        QVERIFY(questionIds(coach).contains("more"));
+        coach.answer("more", QStringList{"none"});
+        coach.pickMeasured(0, true);
+        coach.submit(profile, {}, {});
+        QCOMPARE(coach.stage(), Coach::Ready);
+        QCOMPARE(coach.changes().size(), 1);
+        QCOMPARE(coach.changes().first().to, 0.09);
+        QVERIFY(coach.measured().isEmpty());
+
+        // Now it differs, so the next follow-up compares.
+        profile.left.inner = 0.09;
+        coach.beginRound(5, 0);
+        coach.setMeasured({QVariantMap{{"text", "x"}, {"why", "y"}, {"settings", QVariantMap{{"left.inner", 0.1}}}}});
+        coach.endRound();
+        QVERIFY(questionIds(coach).contains("overall"));
+        coach.answer("overall", "better");
+        coach.answer("more", QStringList{"none"});
+        coach.submit(profile, {}, {});   // Nothing ticked, nothing new: done.
+        QCOMPARE(coach.stage(), Coach::Done);
+    }
+
+    void coachMeasuredBeatsAFeelNudge()
+    {
+        Profile profile;
+        profile.left.inner = 0.08;
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"small"});
+        coach.answer("where", "start");
+        coach.submit(profile, {}, {});
+        coach.beginRound(5, 0);
+        coach.setMeasured({QVariantMap{{"text", "Left stick: raise the deadzone to 10%"}, {"why", "It rests at 8%."},
+                                       {"settings", QVariantMap{{"left.inner", 0.10}}}}});
+        coach.endRound();
+        coach.answer("overall", "same");
+        coach.answer("small", "ignored");   // Feel says smaller...
+        coach.answer("more", QStringList{"none"});
+        coach.pickMeasured(0, true);        // ...the stick says it drifts.
+        coach.submit(profile, {}, {});
+        bool found = false;
+        for (const Coach::Change &c : coach.changes())
+            if (c.key == "left.inner") {
+                QCOMPARE(c.to, 0.10);
+                found = true;
+            }
+        QVERIFY(found);
+    }
+
+    void justMeasureIsRememberedToo()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        const int count = backend.profileNames().size();
+        backend.coachMeasure();
+        QCOMPARE(backend.profileNames().size(), count + 1);
+        QVERIFY(backend.profile().name.startsWith("Trial: "));
+        backend.coachBeginRound(5);
+        backend.coachStopRound();
+        QCOMPARE(backend.coach().value("stage").toString(), QString("followup"));
+        backend.coachAnswer("more", QStringList{"none"});
+        backend.coachSubmit();
+        QCOMPARE(backend.coach().value("stage").toString(), QString("done"));
+        backend.coachFinish("discard");
+        QCOMPARE(backend.profileNames().size(), count);
+        QCOMPARE(backend.tuneHistory().first().toMap().value("mode").toString(), QString("measure"));
+    }
+
+    void coachTrialLeavesTheNormalProfileAlone()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        const Profile normal = backend.profile();
+        const int count = backend.profileNames().size();
+        backend.coachStart();
+        backend.coachAnswer("areas", QStringList{"boost"});
+        backend.coachSubmit();
+        QCOMPARE(backend.profileNames().size(), count + 1);
+        QVERIFY(backend.profile().name.startsWith("Trial: "));
+        QVERIFY(backend.profile().r2.outer < normal.r2.outer);
+        QCOMPARE(backend.profiles().first(), normal);
+
+        backend.coachBeginRound(5);
+        QVERIFY(backend.recording());
+        backend.coachStopRound();
+        QCOMPARE(backend.coach().value("stage").toString(), QString("followup"));
+
+        // Kept: the normal profile takes the trial's settings, the trial goes.
+        const double tuned = backend.profile().r2.outer;
+        backend.coachFinish("keep");
+        QCOMPARE(backend.profileNames().size(), count);
+        QCOMPARE(backend.profile().name, normal.name);
+        QCOMPARE(backend.profile().r2.outer, tuned);
+        QCOMPARE(backend.coach().value("stage").toString(), QString("idle"));
+    }
+
+    void coachDiscardPutsEverythingBack()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("config.json"), false);
+        const QList<Profile> before = backend.profiles();
+        backend.coachStart();
+        backend.coachAnswer("areas", QStringList{"steering"});
+        backend.coachAnswer("steering", "slow");
+        backend.coachAnswer("where", "edge");
+        backend.coachSubmit();
+        QVERIFY(backend.profiles() != before);
+        backend.coachFinish("discard");
+        QCOMPARE(backend.profiles(), before);
+    }
+
+    // ---- Exact boundaries ----
+
+    void percentsRoundUpWithoutFloatError()
+    {
+        QCOMPARE(Curves::ceilPercent(0.07 + 0.02), 0.09);   // Was 0.10 before the fix.
+        QCOMPARE(Curves::ceilPercent(0.0901), 0.10);
+        QCOMPARE(Curves::ceilPercent(0.0), 0.0);
+        QCOMPARE(Curves::ceilPercent(0.5), 0.5);
+        QCOMPARE(Curves::ceilPercent(0.123), 0.13);
+    }
+
+    void stickEdgesAreExact()
+    {
+        StickSettings s;
+        s.inner = 0.1;
+        s.outer = 0.9;
+        s.anti = 0.2;
+        QCOMPARE(Curves::stick({0.1, 0}, s), QPointF(0, 0));          // On the deadzone's edge: nothing.
+        QVERIFY(Curves::stick({0.1001, 0}, s).x() >= 0.2 - 1e-9);    // Just past it: the anti-deadzone at once.
+        QVERIFY(std::abs(Curves::stick({0.9, 0}, s).x() - 1.0) < 1e-9);   // The outer edge is full.
+        QVERIFY(std::abs(Curves::stick({1.0, 0}, s).x() - 1.0) < 1e-9);   // Past it stays full.
+        QCOMPARE(Curves::stick({0, 0}, s), QPointF(0, 0));
+    }
+
+    void triggerEdgesAreExact()
+    {
+        TriggerSettings t;
+        t.inner = 0.1;
+        t.outer = 0.8;
+        QCOMPARE(Curves::trigger(0.1, t), 0.0);
+        QVERIFY(Curves::trigger(0.1001, t) > 0);
+        QCOMPARE(Curves::trigger(0.8, t), 1.0);
+        QCOMPARE(Curves::trigger(1.0, t), 1.0);
+        QCOMPARE(Curves::trigger(0.0, t), 0.0);
+    }
+
+    void capsHoldAtTheirLimits()
+    {
+        Profile p;
+        QVERIFY(p.setValue("left.inner", 0.5));
+        QCOMPARE(p.left.inner, 0.5);                 // Exactly the cap is allowed.
+        QVERIFY(p.setValue("left.inner", 0.5000001));
+        QCOMPARE(p.left.inner, Curves::maxDeadzone);
+        QVERIFY(p.setValue("left.inner", -0.1));
+        QCOMPARE(p.left.inner, 0.0);
+    }
+
+    void redrawThresholdIsInclusive()
+    {
+        LiveState a, b;
+        b.leftRaw = {0.012, 0};
+        QVERIFY(Backend::visiblyDifferent(a, b));
+        b.leftRaw = {0.0119, 0};
+        QVERIFY(!Backend::visiblyDifferent(a, b));
+    }
+
+    void coachStepsStopShrinking()
+    {
+        // Answering back and forth forever still nudges by a quarter step.
+        Profile profile;
+        Coach coach;
+        coach.start();
+        coach.answer("areas", QStringList{"steering"});
+        coach.answer("steering", "twitchy");
+        coach.answer("where", "middle");
+        coach.submit(profile, {}, {});
+        for (int i = 0; i < 8; ++i) {
+            coach.beginRound(5, 0);
+            coach.endRound();
+            coach.answer("overall", "same");
+            coach.answer("steering", i % 2 ? "twitchy" : "slow");
+            coach.answer("more", QStringList{"none"});
+            coach.submit(profile, {}, {});
+        }
+        QCOMPARE(coach.scale("steering"), 0.25);
+        QCOMPARE(coach.stage(), Coach::Ready);
+    }
+
+    void restingJitterDoesNotRedraw()
+    {
+        LiveState rest;
+        rest.leftRaw = {-0.020, -0.020};
+        LiveState flicker = rest;
+        flicker.leftRaw = {-0.012, -0.012};   // One step of a 0..255 stick.
+        QVERIFY(!Backend::visiblyDifferent(rest, flicker));
+        LiveState moved = rest;
+        moved.leftRaw = {0.05, -0.020};
+        QVERIFY(Backend::visiblyDifferent(rest, moved));
+        LiveState pressed = rest;
+        pressed.buttons = 1;
+        QVERIFY(Backend::visiblyDifferent(rest, pressed));
+        // A rate that wobbles around 250 a second stays put.
+        LiveState steady = rest, wobble = rest, faster = rest;
+        steady.rate = 250;
+        wobble.rate = 247.6;
+        faster.rate = 1000;
+        QVERIFY(!Backend::visiblyDifferent(steady, wobble));
+        QVERIFY(Backend::visiblyDifferent(steady, faster));
+        // The last tiny step onto a full trigger still shows.
+        LiveState almost = rest, full = rest;
+        almost.r2Out = 0.995;
+        full.r2Out = 1.0;
+        QVERIFY(Backend::visiblyDifferent(almost, full));
     }
 
     void windowLockKeepsOneWindow()

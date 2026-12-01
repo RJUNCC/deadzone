@@ -95,7 +95,7 @@ void Session::stickSuggestions(const Stick &s, const StickSettings &settings, co
     // wanders, nearly all of the time.
     if (s.rest.size() >= 120) {
         const double drift = percentile(s.rest, 0.995);
-        const double wanted = std::clamp(std::ceil((drift + 0.02) * 100) / 100, 0.02, 0.5);
+        const double wanted = std::clamp(Curves::ceilPercent(drift + 0.02), 0.02, 0.5);
         if (wanted > settings.inner + 0.005)
             out.append(suggestion(tr("%1: raise the deadzone to %2").arg(name, percent(wanted)),
                                   tr("Resting, it wandered up to %1, past the deadzone of %2, so the game saw small movements you did not make.").arg(percent(drift), percent(settings.inner)),
@@ -167,7 +167,7 @@ QVariantList Session::suggestions(const Profile &profile) const
                                   tr("It never went past %1, so the full press at %2 never arrived.").arg(percent(t.peak), percent(settings.outer)),
                                   {{k + ".outer", edge}}));
         const double rest = percentile(t.rest, 0.995);
-        const double wanted = std::clamp(std::ceil((rest + 0.02) * 100) / 100, 0.0, 0.3);
+        const double wanted = std::clamp(Curves::ceilPercent(rest + 0.02), 0.0, 0.3);
         if (rest > 0.01 && wanted > settings.inner + 0.005)
             out.append(suggestion(tr("%1: raise the deadzone to %2").arg(name, percent(wanted)),
                                   tr("A resting finger pressed it up to %1, past the deadzone of %2.").arg(percent(rest), percent(settings.inner)),

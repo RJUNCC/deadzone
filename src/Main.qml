@@ -87,18 +87,28 @@ ApplicationWindow {
 
     // Screenshots for the README are taken without a controller attached.
     property bool previewWithoutController: false
+    // Screenshots show the window as if focused. The performance check puts
+    // it in the background instead (off screen, `active` cannot be trusted).
+    property bool previewAwake: previewWithoutController
+    property bool previewBackground: false
+    readonly property bool awake: (active && !previewBackground) || previewAwake
     readonly property bool hasController: backend.controllers.length > 0 || previewWithoutController
 
     // Right-to-left languages mirror the window; the Translator sets the
     // application's layout direction.
     // Live updates are paced to the display: 240 a second on a 240 Hz screen.
-    readonly property real refreshRate: screen && screen.refreshRate > 0 ? screen.refreshRate : 60
-    onRefreshRateChanged: backend.setDisplayRate(refreshRate)
-    Component.onCompleted: backend.setDisplayRate(refreshRate)
+    // Out of focus, 30 a second is plenty to glance at and costs an eighth
+    // of a 240 Hz screen's redraws.
+    // QML's screen has no refresh rate; main.cpp provides it as displayRate.
+    readonly property real refreshRate: typeof displayRate === "number" && displayRate > 0 ? displayRate : 60
+    readonly property real liveRate: awake ? refreshRate : Math.min(30, refreshRate)
+    onLiveRateChanged: backend.setDisplayRate(liveRate)
+    Component.onCompleted: backend.setDisplayRate(liveRate)
 
     Ambient {
+        objectName: "ambientForTest"
         anchors.fill: parent
-        running: (win.active || win.previewWithoutController) && win.visibility !== Window.Minimized
+        running: win.awake && win.visibility !== Window.Minimized
     }
 
     Item {
@@ -487,7 +497,7 @@ ApplicationWindow {
                         Layout.leftMargin: 20
                         Layout.rightMargin: 20
                     }
-                    SessionCard {
+                    CoachCard {
                         visible: win.hasController
                         Layout.fillWidth: true
                         Layout.leftMargin: 20
@@ -765,7 +775,7 @@ ApplicationWindow {
     Buddy {
         kind: theme.buddy === "none" ? "car" : theme.buddy
         visible: theme.buddy !== "none" && !win.trainerVisible && pages.visible
-        awake: win.active || win.previewWithoutController
+        awake: win.awake
         minX: 20
         maxX: win.width - 20
         // The first card starts 20px into the page; stand on its top edge.

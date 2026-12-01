@@ -14,6 +14,7 @@ HEADERS += \
     src/inputcodes.h \
     src/lightbar.h \
     src/session.h \
+    src/coach.h \
     src/history.h \
     src/overlay.h \
     src/clipboard.h \
@@ -28,6 +29,7 @@ SOURCES += \
     src/curves.cpp \
     src/lightbar.cpp \
     src/session.cpp \
+    src/coach.cpp \
     src/history.cpp \
     src/overlay.cpp \
     src/remapper.cpp \
@@ -55,5 +57,5 @@ win32 {
     QMAKE_CXXFLAGS += /utf-8
     RC_ICONS = pkgbuild/deadzone.ico
     QMAKE_TARGET_DESCRIPTION = Deadzone
-    VERSION = 0.11.0
+    VERSION = 0.12.0
 }

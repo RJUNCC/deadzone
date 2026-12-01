@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "coach.h"
 #include "curves.h"
 #include "gamepads.h"
 #include "lightbar.h"
@@ -76,6 +77,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString platform READ platform CONSTANT)
     // Drivers Windows needs that are not installed: "ViGEmBus", "HidHide".
     Q_PROPERTY(QStringList missingDrivers READ missingDrivers NOTIFY setupChanged)
+    // Tune by feel: the coach's whole state for the window (see Coach::state).
+    Q_PROPERTY(QVariantMap coach READ coach NOTIFY coachChanged)
+    // Finished tunes, newest first (see tuneHistory()).
+    Q_PROPERTY(QVariantList tuneHistory READ tuneHistory NOTIFY coachChanged)
     Q_PROPERTY(int jumpButton READ jumpButton WRITE setJumpButton NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList flips READ flips NOTIFY flipsChanged)
     Q_PROPERTY(QVariantMap flipStats READ flipStats NOTIFY flipsChanged)
@@ -312,6 +317,41 @@ public:
     Q_INVOKABLE void calibrate(const QString &side, const QString &kind);
     Q_INVOKABLE void cancelCalibration();
 
+    // Tune by feel. Start asks the first questions; submit turns the answers
+    // into a trial profile (or nudges it); a round is a session check of a
+    // set length that the player can also stop early; finish keeps the
+    // trial's settings in the normal profile ("keep"), keeps it as a profile
+    // of its own ("new"), or throws it away ("discard").
+    QVariantMap coach() const;
+    Q_INVOKABLE void coachStart();
+    // Just measure: a trial copy and a timed round, no questions first.
+    Q_INVOKABLE void coachMeasure();
+    // Ticks one of the round's measured suggestions for the next round.
+    Q_INVOKABLE void coachPickMeasured(int index, bool picked);
+    Q_INVOKABLE void coachAnswer(const QString &question, const QVariant &value);
+    Q_INVOKABLE void coachSubmit();
+    Q_INVOKABLE void coachBeginRound(int minutes);
+    Q_INVOKABLE void coachStopRound();
+    Q_INVOKABLE void coachConfirmTip(const QString &key);
+    Q_INVOKABLE void coachFinish(const QString &how);
+    // Reads what the player wrote and picks the answers it implies; they
+    // can change them before going on. Uses the built-in phrase reader, or a
+    // local Ollama model when that opt-in setting is on.
+    Q_INVOKABLE void coachDescribe(const QString &text);
+    Q_INVOKABLE void setCoachOllama(bool enabled);
+    // Every finished tune is kept, kept or not: when, which profile, how many
+    // rounds, the settings before and after, what changed, and the game tips.
+    // Either side can come back as a profile of its own, so no ending of a
+    // tune loses work.
+    QVariantList tuneHistory() const;
+    Q_INVOKABLE void restoreTune(int index, const QString &side);
+    Q_INVOKABLE void deleteTune(int index);
+    // Tests point this at a stand-in server.
+    void setOllamaUrl(const QString &url) { m_ollamaUrl = url; }
+    // Shows a live state as if the selected controller sent it, for
+    // previews and the performance check; a real controller wins.
+    void previewLive(const LiveState &state);
+
     // Installs the udev rule that lets deadzone set the lightbar.
     Q_INVOKABLE void allowLightbar();
 
@@ -333,6 +373,8 @@ public:
     // Names of other programs holding any of these device nodes open.
     static QStringList holders(const QStringList &nodes, const QString &procDirectory = "/proc");
     static int runningMatch(const QStringList &matches, const QString &procDirectory = "/proc");
+    // Whether two live states differ by enough to see in the window.
+    static bool visiblyDifferent(const LiveState &a, const LiveState &b);
 
 signals:
     void controllersChanged();
@@ -352,6 +394,7 @@ signals:
     void setupChanged();
     void flipsChanged();
     void recordingChanged();
+    void coachChanged();
 
 private:
     struct Worker {
@@ -402,6 +445,12 @@ private:
     void startDeviceWatch();
     void notify(const QString &title, const QString &body);
     QString uniqueName(const QString &base) const;
+    int profileNamed(const QString &name) const;
+    // Selects the coach's trial profile, making it again from the normal one
+    // if it was deleted. False when neither is there any more.
+    bool selectTrial();
+    // Copies the profile in use as the coach's trial and selects it.
+    void makeTrial();
 
     QString m_configPath;
     bool m_watchDevices;
@@ -419,7 +468,7 @@ private:
     QList<GamepadInfo> m_devices;
     QHash<QString, Worker> m_workers;
     QFileSystemWatcher m_watcher;
-    QTimer m_rescan, m_poll, m_fallbackScan, m_games, m_liveThrottle;
+    QTimer m_rescan, m_poll, m_fallbackScan, m_games, m_liveThrottle, m_liveSettle;
     QElapsedTimer m_liveShown;
     int m_frameInterval = 16;
     bool m_yielding = false;
@@ -427,6 +476,9 @@ private:
     bool m_overlayDirty = false;
 
     LiveState m_live;
+    LiveState m_liveDrawn;   // What the window last drew.
+    LiveState m_previewLive;
+    bool m_hasPreviewLive = false;
 
     struct {
         QString key;        // "left.drift", "right.edge", or empty.
@@ -470,6 +522,17 @@ private:
     bool m_charging = false;
     bool m_lightbarRule = false;
     QStringList m_hiddenIds;
+    Coach m_coach;
+    QJsonArray m_tuneHistory;   // Newest first.
+    void applyDescription(const QVariantMap &answers, const QString &note);
+    QStringList m_coachUnderstood;
+    QString m_coachNote;
+    bool m_coachThinking = false;
+    int m_coachTicket = 0;   // Bumped whenever the tune moves on, so a late reply is dropped.
+    bool m_ollamaEnabled = false;
+    QString m_ollamaModel = "qwen3:8b";
+    QString m_ollamaUrl = "http://127.0.0.1:11434";
+    class QNetworkAccessManager *m_network = nullptr;
     QProcess *m_hider = nullptr;
     bool m_hiding = false;   // Windows: the elevated HidHide call is running.
     QString m_notice, m_hideError;

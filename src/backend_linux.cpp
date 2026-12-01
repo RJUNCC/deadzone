@@ -75,9 +75,14 @@ void Backend::startDeviceWatch()
     m_watcher.addPath("/dev/input");
 }
 
+// Low urgency, so Omarchy shows it for five seconds and lets it go instead
+// of keeping it until it is dismissed. A backend without devices (tests,
+// previews) never notifies the desktop.
 void Backend::notify(const QString &title, const QString &body)
 {
-    QProcess::startDetached("notify-send", {"-a", "deadzone", "-u", "critical", title, body});
+    if (!m_watchDevices)
+        return;
+    QProcess::startDetached("notify-send", {"-a", "deadzone", "-u", "low", "-t", "5000", title, body});
 }
 
 void Backend::refreshLaunchOptions()

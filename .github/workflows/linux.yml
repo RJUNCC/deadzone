@@ -1,0 +1,43 @@
+# Runs the Linux tests on every push: unit tests, QML lint, every screen
+# rendered, the background performance check, and the sanitizer build. Arch,
+# like Omarchy, so Qt matches. The opt-in device tests need /dev/uinput and
+# stay off here.
+name: Linux
+
+on:
+  push:
+    branches: [master, windows]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install build tools and Qt
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git qt6-base qt6-declarative dbus mesa xorg-server-xvfb systemd
+
+      - uses: actions/checkout@v4
+
+      - name: Tests, lint, screens, and performance
+        # A virtual display gives the screen renderer its GPU context (Mesa's
+        # software one). The sandbox hides it from the unit tests, and
+        # bin/screenshots and bin/perf hand it back to the off-screen
+        # renderer only; nothing is shown anywhere.
+        run: xvfb-run -a bin/test
+
+      - name: Sanitizer build
+        run: bin/sanitize
+
+      - name: Render the screens for review
+        if: always()
+        run: xvfb-run -a bin/screenshots
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: build/screens/*.png
+          if-no-files-found: ignore

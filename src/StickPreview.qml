@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 // The stick's travel as a circle: the deadzone shaded in the middle in its
 // shape, the outer edge as a ring, the raw position as a grey dot, and what
@@ -159,7 +160,9 @@ Item {
     onOutChanged: {
         const d = Math.hypot(out.x - lastOut.x, out.y - lastOut.y)
         lastOut = out
-        if (d > 0.03 && theme.particles)
+        // Only in the focused window: a burst redraws the whole window at the
+        // display's rate for its whole life.
+        if (d > 0.03 && theme.particles && Window.window && Window.window.awake === true)
             sparks.fire(cx + out.x * size / 2, cy + out.y * size / 2, Math.min(5, d * 30))
     }
 

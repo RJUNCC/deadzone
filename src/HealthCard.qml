@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // How this controller's sticks have aged: drift over time from every
-// session check and Measure drift.
+// Tune by feel round and Measure drift.
 Rectangle {
     id: root
 
@@ -36,7 +36,7 @@ Rectangle {
                 color: theme.text
             }
             InfoIcon {
-                text: qsTr("Drift is how far a stick wanders while you are not touching it. It grows as a stick wears. Every session check and Measure drift adds a point here, kept per controller, so you can see when a stick starts to go.")
+                text: qsTr("Drift is how far a stick wanders while you are not touching it. It grows as a stick wears. Every round of Tune by feel (or Just measure) and every Measure drift adds a point here, kept per controller, so you can see when a stick starts to go.")
             }
             Item { Layout.fillWidth: true }
             LegendItem { color: theme.accent; mark: "line"; text: qsTr("Left stick %1").arg(root.latest(root.leftPoints, "leftDrift")) }
@@ -48,7 +48,7 @@ Rectangle {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             color: theme.muted
-            text: qsTr("Nothing measured yet. Run a session check, or Measure drift on a stick, to start tracking.")
+            text: qsTr("Nothing measured yet. Play a round of Just measure (Rocket League tab), or Measure drift on a stick, to start tracking.")
         }
 
         Canvas {

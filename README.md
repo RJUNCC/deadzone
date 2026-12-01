@@ -22,11 +22,19 @@ applied. Rumble is passed back to the controller.
 - **Trigger deadzone**: Rocket League adds its own deadzone to the triggers
   in `TAInput.ini`. Deadzone reads it from the game's Proton prefix and
   offers to cancel it with trigger anti-deadzone.
-- **Session check**: play for 2, 5, or 10 minutes while Deadzone watches the
-  controller. It shows heatmaps of where each stick spent its time and
-  suggests changes with their reasons (drift at rest, reach in each
-  direction, diagonal use, small versus full-tilt movement, trigger depth),
-  each with an Apply button. It sees the controller, not the game.
+- **Tune by feel**: say what feels off, by picking from set questions or in
+  your own words ("turning is twitchy halfway through the push"), and
+  Deadzone makes a trial copy of your profile with small changes, plus the
+  in-game settings to type into Rocket League. Play a timed round (5, 10, or
+  15 minutes, or until you stop it or the game closes), answer a few
+  follow-up questions, and the next round nudges a little less, until it
+  feels right. Each round also measures the controller (drift at rest, reach
+  in each direction, trigger depth, heatmaps of where the sticks went) and
+  offers those as changes to tick. **Just measure** skips the questions.
+  Your normal profile only changes if you keep the result, and every tune
+  is listed under Past tunes, where either side can come back as a profile.
+  An optional local Ollama model can help read your own words; it is off by
+  default.
 - **Profiles** start from a preset: Standard, Freestyle (finer aerial
   control), or Worn stick (bigger deadzone, lower outer edge).
 
@@ -95,7 +103,7 @@ analyzer follow the remapping, since they show what the game receives.
   the dodge threshold. A back flip followed by a forward push counts as a
   half-flip cancel, and a forward diagonal followed by a pull back as a speed
   flip cancel, each timed. The jump button can be changed.
-- **Controller health**: every session check and Measure drift adds a point
+- **Controller health**: every Tune by feel round and Measure drift adds a point
   to a per-controller chart of stick drift, with a line telling you when a
   stick's drift is rising.
 - **Export and Import** turn a profile into a `DZ1-` code you can paste to a
@@ -255,7 +263,10 @@ virtual pad looks the same.
 
 ```sh
 bin/build      # build/deadzone
-bin/test       # unit tests, offscreen
+bin/test       # unit tests, QML lint, and every screen rendered; all sandboxed
+bin/lint       # qmllint only; fails on warnings not in tests/qmllint-baseline.txt
+bin/screenshots   # every tab and Tune by feel stage to build/screens/*.png
+bin/perf       # an unfocused window must stay quiet while the stick jitters or moves
 DEADZONE_DEVICE_TESTS=1 bin/test   # also drive pretend controllers end to end (close games first)
 bin/release    # source tarball and AUR PKGBUILD in dist/
 bin/install    # makepkg -fsi, adds it to the app launcher

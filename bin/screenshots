@@ -1,0 +1,20 @@
+#!/bin/sh
+# Renders every tab and each stage of Tune by feel to build/screens/*.png,
+# off screen, with a throwaway config and no controller; nothing appears on
+# the desktop. Fails on any QML warning. --check renders without saving.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+mkdir -p "$ROOT/build/screens-build"
+cd "$ROOT/build/screens-build"
+qmake6 "$ROOT/tests/screens/screens.pro" > /dev/null
+make -j"$(nproc)" > /dev/null
+
+. "$ROOT/bin/sandbox"
+status=0
+# The GPU renderer, as the app uses, so particles render too. It needs the
+# display to make its context; the window itself stays off screen.
+sandboxed env ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"} ${DISPLAY:+DISPLAY="$DISPLAY"} QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl \
+  ./screens "$ROOT/build/screens" "$@" || status=$?
+sandbox_check || status=1
+exit "$status"

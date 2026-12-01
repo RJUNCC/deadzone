@@ -1,0 +1,20 @@
+#!/bin/sh
+# Builds the tests with AddressSanitizer and UndefinedBehaviorSanitizer and
+# runs them sandboxed, like bin/test: a use after free, an overflow, or
+# undefined behaviour stops the run at the line that did it, instead of
+# crashing somewhere later or not at all. Slower than bin/test.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+mkdir -p "$ROOT/build/tests-sanitize"
+cd "$ROOT/build/tests-sanitize"
+qmake6 "$ROOT/tests/deadzone_tests.pro" CONFIG+=sanitizer CONFIG+=sanitize_address CONFIG+=sanitize_undefined CONFIG+=debug
+make -j"$(nproc)"
+
+. "$ROOT/bin/sandbox"
+status=0
+# Leak checking stays off: Qt keeps some allocations until exit on purpose.
+sandboxed env ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  ./deadzone_tests "$@" || status=$?
+sandbox_check || status=1
+exit "$status"

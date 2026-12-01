@@ -182,6 +182,7 @@ Rectangle {
             visible: root.shape !== 3
             Layout.fillWidth: true
             key: root.side + ".inner"
+            to: 0.5
             label: root.split ? qsTr("Horizontal deadzone") : qsTr("Deadzone")
             description: root.split ? qsTr("How far the stick can move left or right before games see anything.")
                                     : qsTr("How far the stick can move before games see anything. Set it just above your stick's drift.")
@@ -190,6 +191,7 @@ Rectangle {
             visible: root.split && root.shape !== 3
             Layout.fillWidth: true
             key: root.side + ".innerY"
+            to: 0.5
             label: qsTr("Vertical deadzone")
             description: qsTr("How far the stick can move up or down before games see anything.")
         }

@@ -13,6 +13,10 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
+#include <QLocale>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QUrl>
 
 #include "remapper.h"
@@ -53,6 +57,12 @@ Backend::Backend(const QString &configPath, bool watchDevices, QObject *parent, 
     m_liveThrottle.setSingleShot(true);
     m_liveThrottle.setTimerType(Qt::PreciseTimer);
     connect(&m_liveThrottle, &QTimer::timeout, this, &Backend::refreshLive);
+    m_liveSettle.setSingleShot(true);
+    m_liveSettle.setInterval(1000);
+    connect(&m_liveSettle, &QTimer::timeout, this, [this] {
+        m_liveDrawn = m_live;
+        emit liveChanged();
+    });
     m_liveShown.start();
     connect(this, &Backend::recordingChanged, this, &Backend::updateSampling);
     connect(this, &Backend::sessionChanged, this, &Backend::updateSampling);
@@ -130,6 +140,14 @@ void Backend::load()
         m_profiles = {first, Presets::make("rocketleague")};
     }
     m_manual = m_current = std::clamp(root.value("current").toInt(0), 0, int(m_profiles.size()) - 1);
+    m_coach = Coach::fromJson(root.value("coach").toObject());
+    m_ollamaEnabled = root.value("ollama").toBool(false);
+    m_tuneHistory = root.value("tuneHistory").toArray();
+    m_ollamaModel = root.value("ollamaModel").toString(m_ollamaModel);
+    // A round cannot carry on across a restart: its session check is gone,
+    // so it goes straight to the questions.
+    if (m_coach.stage() == Coach::Playing)
+        m_coach.endRound();
 }
 
 // Written beside the file and renamed over it, so a crash never leaves a
@@ -144,6 +162,8 @@ void Backend::save()
     for (const Profile &profile : std::as_const(m_profiles))
         profiles.append(profile.toJson());
     QJsonObject root{{"version", 2}, {"profiles", profiles}, {"current", m_manual}, {"active", m_active},
+                     {"coach", m_coach.toJson()}, {"ollama", m_ollamaEnabled}, {"ollamaModel", m_ollamaModel},
+                     {"tuneHistory", m_tuneHistory},
                            {"lightbar", m_lightbar.toJson()}, {"onlyWhileGame", m_onlyWhileGame},
                      {"overlay", m_overlayEnabled}, {"overlayPort", m_overlayPort}, {"comboSwitch", m_comboSwitch},
                      {"rumble", m_rumble}, {"steamInputOff", m_steamInputOff},
@@ -262,7 +282,7 @@ void Backend::setSetting(const QString &key, double value)
     // rather than drawn from nothing; splitting starts square.
     if (key.endsWith(".shape") && after.shape == StickSettings::Custom && before.shape != StickSettings::Custom)
         for (int i = 0; i < 8; ++i)
-            after.radii[i] = std::min(1.0, Curves::boundary(std::cos(i * M_PI / 4), std::sin(i * M_PI / 4), before));
+            after.radii[i] = std::min(Curves::maxDeadzone, Curves::boundary(std::cos(i * M_PI / 4), std::sin(i * M_PI / 4), before));
     if (key.endsWith(".split") && after.split && !before.split)
         after.innerY = after.inner;
     editable() = next;
@@ -872,6 +892,14 @@ void Backend::stopSession()
     m_recording = false;
     m_sessionSeconds = int(m_sessionClock.elapsed() / 1000);
     m_sessionDone = true;
+    if (m_coach.stage() == Coach::Playing) {
+        // What the round measured, against the trial it was played on.
+        m_coach.setMeasured(m_session.suggestions(profile()));
+        m_coach.endRound();
+        save();
+        emit coachChanged();
+        notify(tr("Tune by feel: round over"), tr("How did it feel? Deadzone has a few questions."));
+    }
     const QVariantMap m = m_session.measurements();
     if (!controllerId().isEmpty() && (m.value("leftDrift").toDouble() >= 0 || m.value("rightDrift").toDouble() >= 0)) {
         m_history.addHealth(controllerId(), m.value("leftDrift").toDouble(), m.value("rightDrift").toDouble(),
@@ -912,6 +940,358 @@ void Backend::applyAllSuggestions()
     }
     endEdit();
     emit sessionChanged();
+}
+
+// ---- Tune by feel ----
+
+QVariantMap Backend::coach() const
+{
+    QVariantMap state = m_coach.state();
+    state.insert("understood", m_coachUnderstood);
+    // What is still to pick after reading a description, so it is clear
+    // what the player has to do next.
+    QStringList missing;
+    if (!m_coachUnderstood.isEmpty() || !m_coachNote.isEmpty())
+        for (const QVariant &q : m_coach.questions()) {
+            const QVariantMap question = q.toMap();
+            const QVariant answer = m_coach.answers().value(question.value("id").toString());
+            if (answer.isNull() || answer.toStringList().isEmpty())
+                missing.append(question.value("text").toString());
+        }
+    state.insert("missing", missing);
+    state.insert("note", m_coachNote);
+    state.insert("thinking", m_coachThinking);
+    state.insert("ollama", m_ollamaEnabled);
+    state.insert("ollamaModel", m_ollamaModel);
+    state.insert("game", QVariantMap{{"steering", m_game.value("steering")}, {"aerial", m_game.value("aerial")},
+                                     {"deadzone", m_game.value("deadzone")}, {"dodge", m_game.value("dodge")}});
+    return state;
+}
+
+int Backend::profileNamed(const QString &name) const
+{
+    for (int i = 0; i < m_profiles.size(); ++i)
+        if (m_profiles.at(i).name == name)
+            return i;
+    return -1;
+}
+
+bool Backend::selectTrial()
+{
+    int trial = profileNamed(m_coach.trialName());
+    if (trial < 0) {
+        const int base = profileNamed(m_coach.baseName());
+        if (base < 0)
+            return false;
+        Profile copy = m_profiles.at(base);
+        copy.name = m_coach.trialName();
+        copy.match.clear();
+        m_profiles.append(copy);
+        trial = m_profiles.size() - 1;
+    }
+    if (trial != m_current)
+        selectProfile(trial);
+    return true;
+}
+
+// The trial is a copy of the profile in use; the normal one is never
+// touched unless the player keeps the result.
+void Backend::makeTrial()
+{
+    const QString base = profile().name;
+    duplicateProfile();
+    editable().name = uniqueName(tr("Trial: %1").arg(base));
+    m_coach.setProfiles(base, profile().name);
+}
+
+void Backend::coachMeasure()
+{
+    m_coachUnderstood.clear();
+    m_coachNote.clear();
+    m_coachThinking = false;
+    ++m_coachTicket;
+    m_coach.startMeasure();
+    makeTrial();
+    save();
+    emit coachChanged();
+}
+
+void Backend::coachPickMeasured(int index, bool picked)
+{
+    m_coach.pickMeasured(index, picked);
+    emit coachChanged();
+}
+
+void Backend::coachStart()
+{
+    m_coachUnderstood.clear();
+    m_coachNote.clear();
+    m_coachThinking = false;
+    ++m_coachTicket;
+    m_coach.start();
+    save();
+    emit coachChanged();
+}
+
+void Backend::coachAnswer(const QString &question, const QVariant &value)
+{
+    m_coach.answer(question, value);
+    emit coachChanged();
+}
+
+void Backend::coachSubmit()
+{
+    if (!m_coach.complete() || m_coachThinking)
+        return;
+    m_coachUnderstood.clear();
+    m_coachNote.clear();
+    ++m_coachTicket;
+    if (m_coach.stage() == Coach::Intake) {
+        makeTrial();
+    } else if (!selectTrial()) {
+        m_coach.cancel();
+        save();
+        emit coachChanged();
+        return;
+    }
+
+    Coach::Measured measured;
+    if (m_sessionDone)
+        measured.leftDrift = m_session.measurements().value("leftDrift").toDouble();
+    m_coach.submit(profile(), m_game, measured);
+
+    beginEdit();
+    if (m_coach.revert() && !m_coach.before().isEmpty()) {
+        // That round felt worse: back to how the trial was before it.
+        Profile previous = Profile::fromJson(m_coach.before());
+        previous.name = editable().name;
+        previous.match.clear();
+        editable() = previous;
+        applyProfile();
+    }
+    m_coach.setBefore(profile().toJson());
+    for (const Coach::Change &c : m_coach.changes())
+        setSetting(c.key, c.to);
+    endEdit();
+    save();
+    emit coachChanged();
+}
+
+void Backend::coachBeginRound(int minutes)
+{
+    // A round is a session check; one already running keeps its data.
+    if (m_coach.stage() != Coach::Ready || m_recording || !selectTrial())
+        return;
+    m_coach.beginRound(minutes, QDateTime::currentSecsSinceEpoch());
+    startSession(m_coach.minutes());
+    save();
+    emit coachChanged();
+}
+
+void Backend::coachStopRound()
+{
+    if (m_coach.stage() == Coach::Playing)
+        stopSession();
+}
+
+void Backend::coachConfirmTip(const QString &key)
+{
+    for (const Coach::Tip &t : m_coach.tips())
+        if (t.key == key && !t.done) {
+            // The player changed it in the game, so deadzone's copy of the
+            // game's settings follows.
+            setGameSetting(key, t.to);
+            m_coach.confirmTip(key);
+        }
+    save();
+    emit coachChanged();
+}
+
+void Backend::coachFinish(const QString &how)
+{
+    ++m_coachTicket;
+    m_coachThinking = false;
+    if (m_coach.stage() == Coach::Playing)
+        stopSession();
+    const int trial = profileNamed(m_coach.trialName());
+    const int base = profileNamed(m_coach.baseName());
+
+    // Written down before anything changes, however the tune ends, once
+    // at least one round was played.
+    if (m_coach.round() > 0 && (trial >= 0 || base >= 0)) {
+        QJsonArray tips;
+        for (const Coach::Tip &t : m_coach.tips())
+            tips.append(QJsonObject{{"key", t.key}, {"from", t.from}, {"to", t.to}, {"done", t.done}});
+        QJsonObject entry{{"when", QDateTime::currentDateTime().toString(Qt::ISODate)}, {"base", m_coach.baseName()},
+                          {"how", how == "keep" && base < 0 ? QString("new") : how}, {"rounds", m_coach.round()},
+                          {"mode", m_coach.mode()},
+                          {"tips", tips}, {"game", QJsonObject{{"steering", m_game.value("steering")}, {"aerial", m_game.value("aerial")},
+                                                               {"deadzone", m_game.value("deadzone")}, {"dodge", m_game.value("dodge")}}}};
+        if (base >= 0)
+            entry.insert("before", m_profiles.at(base).toJson());
+        if (trial >= 0)
+            entry.insert("after", m_profiles.at(trial).toJson());
+        m_tuneHistory.prepend(entry);
+        while (m_tuneHistory.size() > 30)
+            m_tuneHistory.removeLast();
+    }
+
+    if (trial >= 0) {
+        pushUndo();
+        // With the normal profile gone, keeping means keeping the trial.
+        if (how == "new" || (how == "keep" && base < 0)) {
+            m_profiles[trial].name = uniqueName(tr("%1 (tuned)").arg(m_coach.baseName()));
+            m_manual = trial;
+        } else {
+            if (how == "keep" && base >= 0) {
+                Profile &normal = m_profiles[base];
+                const Profile &tuned = m_profiles.at(trial);
+                normal.left = tuned.left;
+                normal.right = tuned.right;
+                normal.l2 = tuned.l2;
+                normal.r2 = tuned.r2;
+            }
+            m_profiles.removeAt(trial);
+            const int normal = profileNamed(m_coach.baseName());
+            m_manual = normal >= 0 ? normal : 0;
+        }
+        m_autoIndex = -1;
+        setCurrent(m_manual);
+    }
+    m_coach.cancel();
+    save();
+    emit coachChanged();
+}
+
+QVariantList Backend::tuneHistory() const
+{
+    // The settings a tune can move, shown as before and after.
+    static const QStringList keys{"left.inner", "left.anti", "left.outer", "left.curve", "left.custom", "r2.outer"};
+    QVariantList list;
+    for (const QJsonValue &v : m_tuneHistory) {
+        const QJsonObject e = v.toObject();
+        const Profile before = Profile::fromJson(e.value("before").toObject());
+        const Profile after = Profile::fromJson(e.value("after").toObject());
+        QVariantList changes;
+        if (e.contains("before") && e.contains("after"))
+            for (const QString &key : keys)
+                if (std::abs(before.value(key) - after.value(key)) > 0.004)
+                    changes.append(QVariantMap{{"label", Coach::label(key)}, {"from", Coach::format(key, before.value(key))},
+                                               {"to", Coach::format(key, after.value(key))}});
+        QVariantList tips;
+        for (const QJsonValue &t : e.value("tips").toArray()) {
+            const QJsonObject x = t.toObject();
+            const QString key = x.value("key").toString();
+            tips.append(QVariantMap{{"label", Coach::label(key)}, {"from", Coach::format(key, x.value("from").toDouble())},
+                                    {"to", Coach::format(key, x.value("to").toDouble())}, {"done", x.value("done").toBool()}});
+        }
+        const QDateTime when = QDateTime::fromString(e.value("when").toString(), Qt::ISODate);
+        list.append(QVariantMap{{"when", QLocale().toString(when, QLocale::ShortFormat)}, {"base", e.value("base").toString()},
+                                {"mode", e.value("mode").toString("feel")},
+                                {"how", e.value("how").toString()}, {"rounds", e.value("rounds").toInt()},
+                                {"changes", changes}, {"tips", tips},
+                                {"hasBefore", e.contains("before")}, {"hasAfter", e.contains("after")}});
+    }
+    return list;
+}
+
+void Backend::restoreTune(int index, const QString &side)
+{
+    if (index < 0 || index >= m_tuneHistory.size())
+        return;
+    const QJsonObject e = m_tuneHistory.at(index).toObject();
+    const QString key = side == "before" ? "before" : "after";
+    if (!e.contains(key))
+        return;
+    pushUndo();
+    Profile restored = Profile::fromJson(e.value(key).toObject());
+    const QString date = QDateTime::fromString(e.value("when").toString(), Qt::ISODate).toString("MMM d");
+    restored.name = uniqueName(key == "after" ? tr("%1 (tune %2)").arg(e.value("base").toString(), date)
+                                              : tr("%1 (before tune %2)").arg(e.value("base").toString(), date));
+    restored.match.clear();
+    m_profiles.append(restored);
+    m_autoIndex = -1;
+    m_manual = m_profiles.size() - 1;
+    setCurrent(m_manual);
+    save();
+    emit coachChanged();
+}
+
+void Backend::deleteTune(int index)
+{
+    if (index < 0 || index >= m_tuneHistory.size())
+        return;
+    m_tuneHistory.removeAt(index);
+    save();
+    emit coachChanged();
+}
+
+void Backend::setCoachOllama(bool enabled)
+{
+    if (enabled == m_ollamaEnabled)
+        return;
+    m_ollamaEnabled = enabled;
+    save();
+    emit coachChanged();
+}
+
+void Backend::applyDescription(const QVariantMap &answers, const QString &note)
+{
+    m_coach.applyAnswers(answers);
+    m_coachUnderstood = m_coach.labels(m_coach.validAnswers(answers));
+    m_coachNote = note;
+    if (m_coachUnderstood.isEmpty() && note.isEmpty())
+        m_coachNote = tr("Nothing in that matched the choices. Try naming what feels off (steering, air, flips, boost) and how.");
+    m_coachThinking = false;
+    emit coachChanged();
+}
+
+void Backend::coachDescribe(const QString &text)
+{
+    if (text.trimmed().isEmpty() || m_coachThinking
+        || (m_coach.stage() != Coach::Intake && m_coach.stage() != Coach::FollowUp))
+        return;
+    if (!m_ollamaEnabled) {
+        applyDescription(m_coach.understand(text), {});
+        return;
+    }
+
+    // The model sees only the choices and the player's words, and must
+    // answer with option ids; anything else is dropped by validAnswers.
+    const QJsonObject body = m_coach.ollamaRequest(text, m_ollamaModel);
+
+    if (!m_network)
+        m_network = new QNetworkAccessManager(this);
+    QNetworkRequest request(QUrl(m_ollamaUrl + "/api/generate"));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    request.setTransferTimeout(90000);
+    m_coachThinking = true;
+    emit coachChanged();
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    const int ticket = ++m_coachTicket;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, text, ticket] {
+        reply->deleteLater();
+        // The tune moved on (cancelled, restarted, submitted) while waiting.
+        if (ticket != m_coachTicket)
+            return;
+        const QJsonObject answer = QJsonDocument::fromJson(reply->readAll()).object();
+        const QVariantMap picked = Coach::readOllama(answer.value("response").toString());
+        if (reply->error() != QNetworkReply::NoError) {
+            // No model or no Ollama: the built-in reader still answers.
+            applyDescription(m_coach.understand(text),
+                             tr("Ollama did not answer (%1), so the built-in reader was used.").arg(reply->errorString()));
+            return;
+        }
+        // The built-in reader decides wherever it understood something: a
+        // small local model misreads too often to overrule it. The model
+        // fills in only what the reader left open.
+        QVariantMap merged = m_coach.understand(text);
+        merged.remove("understood");
+        for (auto it = picked.cbegin(); it != picked.cend(); ++it)
+            if (!merged.contains(it.key()))
+                merged.insert(it.key(), it.value());
+        applyDescription(merged, picked.isEmpty() ? tr("Ollama found nothing it could match, so the built-in reader was used.") : QString());
+    });
 }
 
 QString Backend::uniqueName(const QString &base) const
@@ -973,9 +1353,16 @@ void Backend::renameProfile(const QString &name)
     if (trimmed.isEmpty() || trimmed == profile().name)
         return;
     pushUndo();
+    const QString old = profile().name;
     editable().name = uniqueName(trimmed);
+    // A tune in progress follows its profiles by name.
+    if (old == m_coach.baseName())
+        m_coach.setProfiles(profile().name, m_coach.trialName());
+    else if (old == m_coach.trialName())
+        m_coach.setProfiles(m_coach.baseName(), profile().name);
     applyProfile();
     save();
+    emit coachChanged();
 }
 
 void Backend::deleteProfile()
@@ -1030,6 +1417,9 @@ void Backend::checkGames()
     if (running == m_gameRunning)
         return;
     m_gameRunning = running;
+    // Closing the game ends a tune's round early.
+    if (!running && m_coach.stage() == Coach::Playing)
+        stopSession();
     readGameIni();
     ++m_gameRevision;
     emit gameChanged();
@@ -1090,7 +1480,7 @@ void Backend::setRadius(const QString &side, int index, double radius)
     StickSettings &s = side == "right" ? editable().right : editable().left;
     if (index < 0 || index >= s.radii.size())
         return;
-    radius = std::clamp(radius, 0.0, 1.0);
+    radius = std::clamp(radius, 0.0, Curves::maxDeadzone);
     if (qFuzzyCompare(s.radii.at(index) + 1, radius + 1))
         return;
     s.radii[index] = radius;
@@ -1192,7 +1582,7 @@ void Backend::finishCalibration()
     m_calibration.key.clear();
     if (kind == "drift") {
         // A little margin over the worst resting reading, rounded up.
-        const double deadzone = std::clamp(std::ceil((m_calibration.peak + 0.02) * 100) / 100, 0.02, 0.5);
+        const double deadzone = std::clamp(Curves::ceilPercent(m_calibration.peak + 0.02), 0.02, Curves::maxDeadzone);
         change(side + ".inner", deadzone);
         if (!controllerId().isEmpty()) {
             m_history.addHealth(controllerId(), side == "left" ? m_calibration.peak : -1, side == "right" ? m_calibration.peak : -1, -1, -1);
@@ -1382,18 +1772,62 @@ void Backend::scheduleLive()
 
 void Backend::refreshLive()
 {
+    // Counted from every look, drawn or not, so a jittering stick is
+    // checked at most once a display frame rather than on every report.
+    m_liveShown.restart();
     LiveState state;
     if (m_selected >= 0 && m_selected < m_devices.size() && m_workers.contains(m_devices.at(m_selected).id))
         state = m_workers.value(m_devices.at(m_selected).id).remapper->live();
+    else if (m_hasPreviewLive)
+        state = m_previewLive;
     if (state.leftRaw == m_live.leftRaw && state.rightRaw == m_live.rightRaw && state.l2Raw == m_live.l2Raw
         && state.r2Raw == m_live.r2Raw && state.leftOut == m_live.leftOut && state.rightOut == m_live.rightOut
         && state.l2Out == m_live.l2Out && state.r2Out == m_live.r2Out && state.buttons == m_live.buttons
         && state.rate == m_live.rate)
         return;
     m_live = state;
-    m_liveShown.restart();
     m_overlayDirty = true;
+    // A resting stick flickers between two neighbouring readings hundreds of
+    // times a second. The value above stays exact for measuring and
+    // recording, but the window only redraws once something moved enough to
+    // see, so a controller lying on the desk costs nothing.
+    if (!visiblyDifferent(state, m_liveDrawn)) {
+        // A small change still shows within a second, so a stick that crept
+        // to 1% and stopped does not read 0% forever.
+        if (!m_liveSettle.isActive())
+            m_liveSettle.start();
+        return;
+    }
+    m_liveSettle.stop();
+    m_liveDrawn = state;
     emit liveChanged();
+}
+
+void Backend::previewLive(const LiveState &state)
+{
+    m_previewLive = state;
+    m_hasPreviewLive = true;
+    scheduleLive();
+}
+
+bool Backend::visiblyDifferent(const LiveState &a, const LiveState &b)
+{
+    // About a pixel on the stick preview, and more than one step of a
+    // controller that reports 256 positions.
+    constexpr double step = 0.012;
+    auto moved = [](double x, double y) { return std::abs(x - y) >= step; };
+    auto movedPoint = [&](QPointF p, QPointF q) { return moved(p.x(), q.x()) || moved(p.y(), q.y()); };
+    // The report rate wobbles by a report or two every second; only a real
+    // change (a new connection, another polling rate) is worth a redraw.
+    const bool rateChanged = (a.rate > 0) != (b.rate > 0) || std::abs(a.rate - b.rate) > std::max(5.0, b.rate * 0.05);
+    return a.buttons != b.buttons || rateChanged
+        || movedPoint(a.leftRaw, b.leftRaw) || movedPoint(a.rightRaw, b.rightRaw)
+        || movedPoint(a.leftOut, b.leftOut) || movedPoint(a.rightOut, b.rightOut)
+        || moved(a.l2Raw, b.l2Raw) || moved(a.r2Raw, b.r2Raw) || moved(a.l2Out, b.l2Out) || moved(a.r2Out, b.r2Out)
+        // Reaching a limit always shows, however small the last step.
+        || ((a.l2Out == 1.0) != (b.l2Out == 1.0)) || ((a.r2Out == 1.0) != (b.r2Out == 1.0))
+        || ((a.l2Out == 0.0) != (b.l2Out == 0.0)) || ((a.r2Out == 0.0) != (b.r2Out == 0.0))
+        || ((a.leftOut.isNull()) != (b.leftOut.isNull())) || ((a.rightOut.isNull()) != (b.rightOut.isNull()));
 }
 
 void Backend::updateSampling()

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Checks that the window, out of focus, stays quiet while a controller jitters
+# at rest and redraws only about 30 times a second while it moves. Off
+# screen, with a pretend controller fed straight to the window; no real or
+# virtual device is involved.
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+exec "$ROOT/bin/screenshots" --perf

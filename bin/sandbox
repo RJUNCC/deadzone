@@ -1,0 +1,28 @@
+# Sourced by bin/test and bin/screenshots: runs a command cut off from the
+# desktop and the user's files. `sandboxed cmd...` runs it; `sandbox_check`
+# then fails if it tried to run any of the stand-in commands.
+
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/deadzone-sandbox.XXXXXX")"
+trap 'rm -rf "$SANDBOX"' EXIT
+mkdir -p "$SANDBOX/bin" "$SANDBOX/home"
+: > "$SANDBOX/calls"
+for cmd in notify-send systemctl pkexec setfacl xdg-open; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$cmd" "$SANDBOX/calls" > "$SANDBOX/bin/$cmd"
+  chmod +x "$SANDBOX/bin/$cmd"
+done
+
+sandboxed() {
+  env -u HYPRLAND_INSTANCE_SIGNATURE -u WAYLAND_DISPLAY -u DISPLAY \
+    HOME="$SANDBOX/home" XDG_CONFIG_HOME="$SANDBOX/home/.config" XDG_DATA_HOME="$SANDBOX/home/.local/share" \
+    XDG_STATE_HOME="$SANDBOX/home/.local/state" XDG_CACHE_HOME="$SANDBOX/home/.cache" \
+    PATH="$SANDBOX/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= \
+    dbus-run-session -- "$@"
+}
+
+sandbox_check() {
+  if [ -s "$SANDBOX/calls" ]; then
+    echo "FAIL: the run tried to reach the desktop:" >&2
+    sed 's/^/  /' "$SANDBOX/calls" >&2
+    return 1
+  fi
+}

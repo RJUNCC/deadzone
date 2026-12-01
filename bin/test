@@ -1,4 +1,14 @@
 #!/bin/sh
+# Builds and runs the tests, then lints the QML, renders every screen
+# (failing on any QML warning), and checks that a background window stays
+# quiet while the controller moves (bin/perf). Pass test names to run only those tests
+# (the lint and screens are skipped then).
+#
+# Tests never reach the desktop: they run with a throwaway home folder, a
+# private message bus, and stand-ins for the commands deadzone runs
+# (notify-send, systemctl, pkexec, setfacl, xdg-open; udevadm stays, for the read-only rule check) that record any call. A recorded
+# call fails the run, so a test can never leave a notification on screen,
+# touch the background service, or ask for a password.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -7,4 +17,15 @@ cd "$ROOT/build/tests"
 
 qmake6 "$ROOT/tests/deadzone_tests.pro"
 make -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen ./deadzone_tests
+
+. "$ROOT/bin/sandbox"
+status=0
+sandboxed ./deadzone_tests "$@" || status=$?
+sandbox_check || status=1
+[ "$status" -eq 0 ] || exit "$status"
+
+if [ "$#" -eq 0 ]; then
+  "$ROOT/bin/lint"
+  "$ROOT/bin/screenshots" --check
+  "$ROOT/bin/perf"
+fi

@@ -13,7 +13,9 @@
 #include <QQuickStyle>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <QScreen>
 #include <QUrl>
+#include <QWindow>
 
 #include <csignal>
 #include <cstdio>
@@ -35,7 +37,7 @@
 
 namespace {
 
-const char *version = "0.11.0";
+const char *version = "0.12.0";
 
 void usage(FILE *out)
 {
@@ -262,9 +264,26 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("backend", &backend);
     Clipboard clipboard;
     engine.rootContext()->setContextProperty("clipboard", &clipboard);
+    // The display's refresh rate paces live updates; QML cannot read it.
+    engine.rootContext()->setContextProperty("displayRate", 60.0);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().first())) {
+        auto updateRate = [&engine, window] {
+            if (window->screen())
+                engine.rootContext()->setContextProperty("displayRate", window->screen()->refreshRate());
+        };
+        // The rate changes when the window moves screens, or when the screen
+        // itself switches mode (a Hyprland monitor rule, 144 to 240 Hz).
+        auto watchScreen = [window, updateRate](QScreen *screen) {
+            if (screen)
+                QObject::connect(screen, &QScreen::refreshRateChanged, window, updateRate);
+            updateRate();
+        };
+        QObject::connect(window, &QWindow::screenChanged, &engine, watchScreen);
+        watchScreen(window->screen());
+    }
 
     return app.exec();
 }
