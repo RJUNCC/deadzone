@@ -60,6 +60,7 @@ Rectangle {
             Repeater {
                 model: root.metrics
                 delegate: Button {
+                    id: metricButton
                     required property var modelData
                     required property int index
                     text: modelData.label
@@ -68,15 +69,15 @@ Rectangle {
                     leftPadding: 10
                     rightPadding: 10
                     contentItem: Label {
-                        text: parent.text
+                        text: metricButton.text
                         font.pixelSize: 12
-                        color: root.metric === parent.index ? theme.accentForeground : theme.textSecondary
+                        color: root.metric === metricButton.index ? theme.accentForeground : theme.textSecondary
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
                     background: Rectangle {
                         radius: Math.min(4, theme.radius)
-                        color: root.metric === parent.index ? theme.accent : parent.hovered ? theme.hover : theme.raised
+                        color: root.metric === metricButton.index ? theme.accent : metricButton.hovered ? theme.hover : theme.raised
                     }
                     onClicked: root.metric = index
                 }

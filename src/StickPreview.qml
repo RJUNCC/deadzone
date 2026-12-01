@@ -162,7 +162,7 @@ Item {
         lastOut = out
         // Only in the focused window: a burst redraws the whole window at the
         // display's rate for its whole life.
-        if (d > 0.03 && theme.particles && Window.window && Window.window.awake === true)
+        if (d > 0.03 && theme.particles && Window.window && Window.window["awake"] === true)
             sparks.fire(cx + out.x * size / 2, cy + out.y * size / 2, Math.min(5, d * 30))
     }
 

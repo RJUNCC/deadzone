@@ -198,7 +198,7 @@ Rectangle {
                     required property var modelData
                     Layout.fillWidth: true
                     spacing: 10
-                    Rectangle { Layout.alignment: Qt.AlignTop; Layout.topMargin: 4; width: 10; height: 10; radius: 5; color: theme.accent }
+                    Rectangle { Layout.alignment: Qt.AlignTop; Layout.topMargin: 4; implicitWidth: 10; implicitHeight: 10; radius: 5; color: theme.accent }
                     Label { Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.text; text: modelData }
                 }
             }
